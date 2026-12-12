@@ -2124,19 +2124,434 @@ where
                     .with_diagnostics(integrity.clone())
             })?;
             let entry = views.dex_entry(logical);
-            for declaration in method_declarations_for_parsed(
-                &parsed,
-                &entry,
-                view,
-                backend_bytes,
-                &probe,
-            )? {
+            for class_summary in parsed.dex().list_classes() {
                 probe.check()?;
-                visitor(&declaration)?;
+                let descriptor = ClassDescriptor::from_normalized(class_summary.descriptor.clone())
+                    .map_err(|error| {
+                        Error::malformed_input(format!(
+                            "class_def {} has invalid descriptor: {error}",
+                            class_summary.class_idx
+                        ))
+                    })?;
+                let class_id = ClassId::new(view.id(), class_summary.class_idx as u32);
+                let class = Class::new(class_id, entry.clone(), descriptor);
+                let rows = parsed
+                    .dex()
+                    .list_methods(class_summary.class_idx, backend_bytes)
+                    .map_err(|error| {
+                        map_backend_error(droidsaw_dex::analysis::BackendError::Dex(error))
+                            .with_context("backend method declaration parse")
+                            .with_diagnostics(integrity.clone())
+                    })?;
+                let mut class_methods = Vec::with_capacity(rows.len());
+                for summary in rows {
+                    probe.check()?;
+                    let method_id = MethodId::new(view.id(), summary.method_idx);
+                    let identity = MethodIdentity::new(
+                        method_id,
+                        entry.clone(),
+                        DexText::from_str_lossless(class.descriptor().as_str()),
+                        DexText::from_str_lossless(&summary.name),
+                        Prototype::new(
+                            summary
+                                .parameters
+                                .iter()
+                                .map(|parameter| DexText::from_str_lossless(parameter))
+                                .collect(),
+                            DexText::from_str_lossless(&summary.return_type),
+                        ),
+                    );
+                    class_methods.push(MethodDeclaration::new(
+                        MethodTarget::new(class_id, method_id),
+                        identity,
+                        class.clone(),
+                        summary.access_flags,
+                        summary.is_direct,
+                        summary.has_code,
+                        summary.code_off,
+                    ));
+                }
+                class_methods.sort_by_key(MethodDeclaration::target);
+                for declaration in &class_methods {
+                    probe.check()?;
+                    visitor(declaration)?;
+                }
             }
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "decompile")]
+fn visit_field_declarations<F>(
+    artifact: &Artifact,
+    scope: &MethodScope,
+    control: &OperationControl,
+    mut visitor: F,
+) -> Result<(), Error>
+where
+    F: FnMut(&Class, &FieldDeclaration) -> Result<(), Error>,
+{
+    let inputs = resolve_method_scope(artifact, scope)?;
+    let guard = ControlGuard::new(control);
+    let probe = guard.probe();
+    let input_limits = artifact.limits.input();
+    let declared_total = declared_scope_bytes(artifact, &inputs);
+    if declared_total > input_limits.max_total_decoded_bytes {
+        return Err(Error::resource_limit(format!(
+            "the selected method scope declares {declared_total} decoded bytes, above the {} per-operation limit",
+            input_limits.max_total_decoded_bytes
+        )));
+    }
+    let decoded = AtomicU64::new(0);
+    for input in inputs {
+        probe.check()?;
+        let _decode_permit = match &input {
+            MethodScopeInput::Archive { entry, .. } => Some(artifact.runtime.memory.reserve_with_limit(
+                entry.declared_uncompressed_bytes(),
+                artifact.limits.max_engine_owned_bytes,
+                "decoded field declaration DEX entry",
+            )?),
+            MethodScopeInput::Raw { .. } => None,
+        };
+        let (buffer, ordinal, raw_name, wanted_logical) = match input {
+            MethodScopeInput::Raw { logical } => (None, 0, b"<memory.dex>".to_vec(), logical),
+            MethodScopeInput::Archive { entry, logical } => {
+                let ordinal = entry.ordinal;
+                let raw_name = entry.raw_name.clone();
+                let data = zip::read_entry(&artifact.bytes, &entry, &input_limits, &decoded, &probe)?;
+                (Some(data), ordinal, raw_name, logical)
+            }
+        };
+        let data = buffer.as_deref().unwrap_or(&artifact.bytes);
+        let (views, integrity) =
+            container::validate_dex_entry(artifact.id, ordinal, &raw_name, data, &probe)?;
+        if wanted_logical.is_some_and(|wanted| wanted as usize >= views.views.len()) {
+            return Err(Error::invalid_query("selected logical DEX does not exist"));
+        }
+        for (logical, view) in views.views.iter().enumerate() {
+            let logical_u32 = u32::try_from(logical).map_err(|_| {
+                Error::malformed_input("logical DEX ordinal exceeds the public identity range")
+            })?;
+            if wanted_logical.is_some_and(|wanted| wanted != logical_u32) {
+                continue;
+            }
+            probe.check()?;
+            let view_integrity: Vec<Diagnostic> = integrity
+                .iter()
+                .filter(|diagnostic| diagnostic.dex() == Some(view.id()))
+                .cloned()
+                .collect();
+            let work_entry = views.dex_entry(logical);
+            let work_view = dex::DexView::new(work_entry, view.bytes());
+            let work_bytes = dex::estimated_scan_work(&work_view, &artifact.limits.scan)?;
+            let _scan_memory = artifact.runtime.memory.reserve_with_limit(
+                work_bytes,
+                artifact.limits.max_engine_owned_bytes,
+                "field declaration DEX working set",
+            )?;
+            let _scratch_memory = artifact.runtime.memory.reserve_with_limit(
+                container::backend_scratch_bytes(view, &view_integrity) as u64,
+                artifact.limits.max_engine_owned_bytes,
+                "backend normalization scratch",
+            )?;
+            let scratch = container::backend_scratch(view, &view_integrity);
+            let backend_bytes = scratch
+                .as_ref()
+                .map(|scratch| scratch.bytes.as_slice())
+                .unwrap_or_else(|| view.bytes());
+            let budget = guard.backend_budget(backend_bytes.len() as u64, artifact);
+            let parsed = droidsaw_dex::analysis::parse_for_analysis(
+                backend_bytes,
+                &droidsaw_dex::analysis::ParseOptions::default(),
+                &budget,
+                &guard.backend,
+            )
+            .map_err(|error| {
+                map_backend_error(error)
+                    .with_context("backend field declaration parse")
+                    .with_diagnostics(integrity.clone())
+            })?;
+            let entry = views.dex_entry(logical);
+            for class_summary in parsed.dex().list_classes() {
+                probe.check()?;
+                let descriptor = ClassDescriptor::from_normalized(class_summary.descriptor.clone())
+                    .map_err(|error| {
+                        Error::malformed_input(format!(
+                            "class_def {} has invalid descriptor: {error}",
+                            class_summary.class_idx
+                        ))
+                    })?;
+                let class_id = ClassId::new(view.id(), class_summary.class_idx as u32);
+                let class = Class::new(class_id, entry.clone(), descriptor);
+                let field_rows = parsed
+                    .dex()
+                    .list_fields(class_summary.class_idx, backend_bytes)
+                    .map_err(|error| {
+                        map_backend_error(droidsaw_dex::analysis::BackendError::Dex(error))
+                            .with_context("backend field declaration parse")
+                            .with_diagnostics(integrity.clone())
+                    })?;
+                let mut class_fields = Vec::with_capacity(field_rows.len());
+                for summary in field_rows {
+                    probe.check()?;
+                    let field_id = FieldId::new(view.id(), summary.field_idx);
+                    class_fields.push(FieldDeclaration::new(
+                        field_id,
+                        class_id,
+                        DexText::from_str_lossless(class.descriptor().as_str()),
+                        DexText::from_str_lossless(&summary.name),
+                        DexText::from_str_lossless(&summary.field_type),
+                        summary.access_flags,
+                        summary.is_static,
+                        if summary.is_static {
+                            backend_static_value(
+                                parsed.dex(),
+                                class_summary.class_idx,
+                                summary.field_idx,
+                            )?
+                        } else {
+                            None
+                        },
+                    ));
+                }
+                class_fields.sort_by_key(FieldDeclaration::id);
+                for field in &class_fields {
+                    probe.check()?;
+                    visitor(&class, field)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "decompile")]
+fn class_declarations(
+    artifact: &Artifact,
+    class_id: ClassId,
+    control: &OperationControl,
+) -> Result<Report<MethodInventory>, Error> {
+    if class_id.dex().artifact() != artifact.id {
+        return Err(Error::invalid_query(
+            "class id belongs to a different artifact",
+        ));
+    }
+    let scope = MethodScope::Dexes(vec![class_id.dex()]);
+    let inputs = resolve_method_scope(artifact, &scope)?;
+    let guard = ControlGuard::new(control);
+    let probe = guard.probe();
+    let input_limits = artifact.limits.input();
+    let declared_total = declared_scope_bytes(artifact, &inputs);
+    if declared_total > input_limits.max_total_decoded_bytes {
+        return Err(Error::resource_limit(format!(
+            "the selected class scope declares {declared_total} decoded bytes, above the {} per-operation limit",
+            input_limits.max_total_decoded_bytes
+        )));
+    }
+    let decoded = AtomicU64::new(0);
+    let mut work_memory = Vec::new();
+    let mut methods = Vec::new();
+    let mut fields = Vec::new();
+    let mut resolved_dexes = Vec::new();
+    let mut dex_entries = Vec::new();
+    let mut diagnostics = artifact.open_diagnostics.clone();
+    let scan_limits = artifact.limits.scan;
+    let mut used = (0usize, 0usize, 0u64);
+    let mut found_class = false;
+
+    for input in inputs {
+        probe.check()?;
+        let _decode_memory = match &input {
+            MethodScopeInput::Archive { entry, .. } => Some(artifact.runtime.memory.reserve_with_limit(
+                entry.declared_uncompressed_bytes(),
+                artifact.limits.max_engine_owned_bytes,
+                "decoded class-declarations DEX entry",
+            )?),
+            MethodScopeInput::Raw { .. } => None,
+        };
+        let (buffer, ordinal, raw_name, wanted_logical) = match input {
+            MethodScopeInput::Raw { logical } => (None, 0, b"<memory.dex>".to_vec(), logical),
+            MethodScopeInput::Archive { entry, logical } => {
+                let ordinal = entry.ordinal;
+                let raw_name = entry.raw_name.clone();
+                let data = zip::read_entry(&artifact.bytes, &entry, &input_limits, &decoded, &probe)?;
+                (Some(data), ordinal, raw_name, logical)
+            }
+        };
+        let data = buffer.as_deref().unwrap_or(&artifact.bytes);
+        let (views, integrity) =
+            container::validate_dex_entry(artifact.id, ordinal, &raw_name, data, &probe)?;
+        diagnostics.extend(integrity.clone());
+        if wanted_logical.is_some_and(|wanted| wanted as usize >= views.views.len()) {
+            return Err(Error::invalid_query("selected logical DEX does not exist"));
+        }
+        for (logical, view) in views.views.iter().enumerate() {
+            let logical_u32 = u32::try_from(logical).map_err(|_| {
+                Error::malformed_input("logical DEX ordinal exceeds the public identity range")
+            })?;
+            if wanted_logical.is_some_and(|wanted| wanted != logical_u32) || view.id() != class_id.dex() {
+                continue;
+            }
+            probe.check()?;
+            let view_integrity: Vec<Diagnostic> = integrity
+                .iter()
+                .filter(|diagnostic| diagnostic.dex() == Some(view.id()))
+                .cloned()
+                .collect();
+            let work_entry = views.dex_entry(logical);
+            let work_view = dex::DexView::new(work_entry, view.bytes());
+            let work_bytes = dex::estimated_scan_work(&work_view, &scan_limits)?;
+            let scan_memory = artifact.runtime.memory.reserve_with_limit(
+                work_bytes,
+                artifact.limits.max_engine_owned_bytes,
+                "class declarations DEX working set",
+            )?;
+            work_memory.push(scan_memory);
+            let _scratch_memory = artifact.runtime.memory.reserve_with_limit(
+                container::backend_scratch_bytes(view, &view_integrity) as u64,
+                artifact.limits.max_engine_owned_bytes,
+                "backend normalization scratch",
+            )?;
+            let scratch = container::backend_scratch(view, &view_integrity);
+            let backend_bytes = scratch
+                .as_ref()
+                .map(|scratch| scratch.bytes.as_slice())
+                .unwrap_or_else(|| view.bytes());
+            let budget = guard.backend_budget(backend_bytes.len() as u64, artifact);
+            let parsed = droidsaw_dex::analysis::parse_for_analysis(
+                backend_bytes,
+                &droidsaw_dex::analysis::ParseOptions::default(),
+                &budget,
+                &guard.backend,
+            )
+            .map_err(|error| {
+                map_backend_error(error)
+                    .with_context("backend class declarations parse")
+                    .with_diagnostics(diagnostics.clone())
+            })?;
+            let class_def_idx = usize::try_from(class_id.class_def_idx()).map_err(|_| {
+                Error::invalid_query("class_def index cannot fit the host index")
+            })?;
+            let class_def = parsed
+                .dex()
+                .class_defs
+                .get(class_def_idx)
+                .ok_or_else(|| Error::invalid_query("class_def index does not exist"))?;
+            let descriptor_text = parsed
+                .dex()
+                .get_type_descriptor(class_def.class_idx)
+                .map_err(|error| {
+                    Error::malformed_input(format!(
+                        "class_def {class_def_idx} has invalid descriptor: {error}"
+                    ))
+                })?;
+            let descriptor = ClassDescriptor::from_normalized(descriptor_text.to_owned()).map_err(|error| {
+                Error::malformed_input(format!(
+                    "class_def {class_def_idx} has invalid descriptor: {error}"
+                ))
+            })?;
+            let entry = views.dex_entry(logical);
+            let class = Class::new(class_id, entry.clone(), descriptor);
+            found_class = true;
+            resolved_dexes.push(view.id());
+            dex_entries.push(entry.clone());
+
+            let field_rows = parsed
+                .dex()
+                .list_fields(class_def_idx, backend_bytes)
+                .map_err(|error| {
+                    map_backend_error(droidsaw_dex::analysis::BackendError::Dex(error))
+                        .with_context("backend field declaration parse")
+                        .with_diagnostics(diagnostics.clone())
+                })?;
+            for summary in field_rows {
+                probe.check()?;
+                let field_id = FieldId::new(view.id(), summary.field_idx);
+                let field = FieldDeclaration::new(
+                    field_id,
+                    class_id,
+                    DexText::from_str_lossless(class.descriptor().as_str()),
+                    DexText::from_str_lossless(&summary.name),
+                    DexText::from_str_lossless(&summary.field_type),
+                    summary.access_flags,
+                    summary.is_static,
+                    if summary.is_static {
+                        backend_static_value(parsed.dex(), class_def_idx, summary.field_idx)?
+                    } else {
+                        None
+                    },
+                );
+                charge_results(&mut used, field_declaration_size(&field), &scan_limits)?;
+                fields.push(field);
+            }
+
+            let rows = parsed
+                .dex()
+                .list_methods(class_def_idx, backend_bytes)
+                .map_err(|error| {
+                    map_backend_error(droidsaw_dex::analysis::BackendError::Dex(error))
+                        .with_context("backend class_data parse")
+                        .with_diagnostics(diagnostics.clone())
+                })?;
+            for summary in rows {
+                probe.check()?;
+                let method_id = MethodId::new(view.id(), summary.method_idx);
+                let target = MethodTarget::new(class_id, method_id);
+                let identity = MethodIdentity::new(
+                    method_id,
+                    entry.clone(),
+                    DexText::from_str_lossless(class.descriptor().as_str()),
+                    DexText::from_str_lossless(&summary.name),
+                    Prototype::new(
+                        summary
+                            .parameters
+                            .iter()
+                            .map(|parameter| DexText::from_str_lossless(parameter))
+                            .collect(),
+                        DexText::from_str_lossless(&summary.return_type),
+                    ),
+                );
+                let row = MethodDeclaration::new(
+                    target,
+                    identity,
+                    class.clone(),
+                    summary.access_flags,
+                    summary.is_direct,
+                    summary.has_code,
+                    summary.code_off,
+                );
+                charge_results(&mut used, method_declaration_size(&row), &scan_limits)?;
+                methods.push(row);
+            }
+        }
+    }
+    if !found_class {
+        return Err(Error::new(ErrorKind::NotFound)
+            .with_context("selected class identity does not exist in its DEX")
+            .with_diagnostics(diagnostics));
+    }
+    methods.sort_by_key(MethodDeclaration::target);
+    fields.sort_by_key(FieldDeclaration::id);
+    let stats = OperationStats {
+        selected_dexes: resolved_dexes.len() as u32,
+        scanned_methods: methods.len() as u64,
+        result_items: (methods.len() + fields.len()) as u64,
+        ..Default::default()
+    };
+    let memory = reserve_report_memory(
+        artifact,
+        used.1,
+        &diagnostics,
+        "class declarations report",
+    )?;
+    drop(work_memory);
+    Ok(Report::new(
+        MethodInventory::new(scope, resolved_dexes, dex_entries, fields, methods),
+        diagnostics,
+        stats,
+    )
+    .with_memory(memory))
 }
 
 #[cfg(feature = "decompile")]
@@ -4874,6 +5289,42 @@ impl Engine {
         self.runtime
             .pool
             .install(|| visit_method_declarations(artifact, scope, control, visitor))
+    }
+
+    /// Visits each declared field in deterministic per-class scope order
+    /// without materializing a whole-scope inventory.
+    #[cfg(feature = "decompile")]
+    pub fn visit_field_declarations<F>(
+        &self,
+        artifact: &Artifact,
+        scope: &MethodScope,
+        control: &OperationControl,
+        visitor: F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(&Class, &FieldDeclaration) -> Result<(), Error> + Send,
+    {
+        let _admission = self.admit(control)?;
+        self.check_ownership(artifact)?;
+        self.runtime
+            .pool
+            .install(|| visit_field_declarations(artifact, scope, control, visitor))
+    }
+
+    /// Lists declared fields and methods for one exact `ClassId` without
+    /// materializing or charging sibling classes in the same DEX.
+    #[cfg(feature = "decompile")]
+    pub fn class_declarations(
+        &self,
+        artifact: &Artifact,
+        class_id: ClassId,
+        control: &OperationControl,
+    ) -> Result<Report<MethodInventory>, Error> {
+        let _admission = self.admit(control)?;
+        self.check_ownership(artifact)?;
+        self.runtime
+            .pool
+            .install(|| class_declarations(artifact, class_id, control))
     }
 
     #[cfg(feature = "decompile")]
